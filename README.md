@@ -55,16 +55,16 @@ make clean    # Removes binaries, object files, audit.txt, and leftover IPC obje
 
 ## Team Division (3 Members)
 
-1. **Member 1 (Core Infrastructure, IPC, Monitor Library & Invariants):**
+1. **Md.Hasibul Alam (Core Infrastructure, IPC, Monitor Library & Invariants):**
    - `.gitignore`, `Makefile`, `README.md`, `include/common.h`, `include/monitor.h`
    - `src/monitor.c` (Hoare signal-and-wait monitor library + sem-op counter)
    - `src/ipc.c` (POSIX shm, POSIX unnamed semaphore, System V semaphore set, `/tmp/cse325_g5_audit` FIFO, signal/exit cleanup)
    - `src/stats.c` (`CLOCK_MONOTONIC` timing, 5 `CHECK` invariants, summary report, 18-column CSV writer)
    - `src/main.c` CLI argument parser and smoke-test harness
-2. **Member 2 (Registrar Orchestration & Semaphore Modes):**
+2. **Md.Muktadirul Haque (Registrar Orchestration & Semaphore Modes):**
    - `src/main.c` (`fork()` students & auditor, FIFO -> `audit.txt`, `alarm()` deadlock detection for `atomic_bad`, `waitpid()` cleanup)
    - `src/student.c` (`nosync`, `global`, `percourse`, `atomic_bad`, `atomic`, bundle selection with `-hot`, 5% drop, wait time & DB delay)
-3. **Member 3 (Auditor, Monitor Mode & Experiments):**
+3. **Dibakar Chakraborty (Auditor, Monitor Mode & Experiments):**
    - `src/auditor.c` (50 ms consistent snapshot across modes, S1/S2/S3 invariant checks, FIFO output)
    - `src/student.c` (`monitor` mode: `register_bundle()`, `drop()`, optional Bonus FIFO wait queue on `seat_free[c]`)
    - `scripts/run_experiments.sh` & `results/E1.csv`–`E5.csv`
