@@ -133,7 +133,9 @@ void stats_evaluate(const SharedData *shm, const Config *cfg,
                 sec_cnt++;
             }
         }
-        if (sec_cnt % BUNDLE_SIZE != 0) {
+        /* A one-seat drop is legitimate; restore dropped seats when checking
+         * whether registrations were committed as complete bundles. */
+        if ((sec_cnt + shm->stats[s].seats_dropped) % BUNDLE_SIZE != 0) {
             partial_bundles++;
         }
     }
