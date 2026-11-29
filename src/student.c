@@ -32,25 +32,143 @@ static void record_wait(StudentStats *stats,
     if (ns > stats->max_wait_ns) stats->max_wait_ns = ns;
 }
 
+static void wq_push(SharedData *shm, int c, int sid) {
+    if (shm->wq_count[c] >= MAX_STUDENTS) return;
+    shm->wait_queue[c][shm->wq_tail[c]] = sid;
+    shm->wq_tail[c] = (shm->wq_tail[c] + 1) % MAX_STUDENTS;
+    shm->wq_count[c]++;
+}
+
+static int wq_is_head(const SharedData *shm, int c, int sid) {
+    return shm->wq_count[c] > 0 && shm->wait_queue[c][shm->wq_head[c]] == sid;
+}
+
+static void wq_remove(SharedData *shm, int c, int sid) {
+    int count = shm->wq_count[c];
+    for (int i = 0; i < count; i++) {
+        int idx = (shm->wq_head[c] + i) % MAX_STUDENTS;
+        if (shm->wait_queue[c][idx] == sid) {
+            for (int j = i; j < count - 1; j++) {
+                int dst = (shm->wq_head[c] + j) % MAX_STUDENTS;
+                int src = (shm->wq_head[c] + j + 1) % MAX_STUDENTS;
+                shm->wait_queue[c][dst] = shm->wait_queue[c][src];
+            }
+            shm->wq_tail[c] = (shm->wq_tail[c] - 1 + MAX_STUDENTS) % MAX_STUDENTS;
+            shm->wq_count[c]--;
+            return;
+        }
+    }
+}
+
+static int monitor_count_waiting(const SharedData *shm, int num_courses) {
+    int total = 0;
+    for (int c = 0; c < num_courses; c++) {
+        total += shm->wq_count[c];
+    }
+    return total;
+}
+
+static int monitor_count_finished(const SharedData *shm, const Config *cfg) {
+    if (cfg->items <= 0) return 0;
+    int finished = 0;
+    for (int s = 0; s < cfg->students; s++) {
+        if (shm->stats[s].ops_completed >= cfg->items) finished++;
+    }
+    return finished;
+}
+
+static void monitor_notify_exit(SharedData *shm, const Config *cfg) {
+    if (mon_enter(&shm->reg_monitor) == -1) return;
+    if (cfg->items <= 0) {
+        shm->stop_flag = 1;
+    }
+    int waiting = monitor_count_waiting(shm, cfg->courses);
+    int finished = monitor_count_finished(shm, cfg);
+    if (shm->stop_flag || waiting + finished >= cfg->students) {
+        for (int c = 0; c < cfg->courses; c++) {
+            if (shm->wq_count[c] > 0) {
+                cond_signal(&shm->reg_monitor, &shm->seat_free[c]);
+            }
+        }
+    }
+    mon_leave(&shm->reg_monitor);
+}
+
 /* These procedures are the only monitor-mode registration/drop paths. */
 static int monitor_register(SharedData *shm, const Config *cfg, int sid,
                             const int bundle[BUNDLE_SIZE],
                             StudentStats *stats) {
-    struct timespec started, ended;
+    struct timespec started, entered;
     stats_now(&started);
     if (mon_enter(&shm->reg_monitor) == -1) return -1;
-    stats_now(&ended);
-    unsigned long long wait_ns = stats_elapsed_ns(&started, &ended);
-    stats->total_wait_ns += wait_ns;
-    if (wait_ns > stats->max_wait_ns) stats->max_wait_ns = wait_ns;
+    stats_now(&entered);
+    unsigned long long wait_ns = stats_elapsed_ns(&started, &entered);
 
     stats_sleep_us(cfg->db_us);
-    if (ipc_should_terminate()) {
+    if (ipc_should_terminate() || shm->stop_flag) {
+        stats->total_wait_ns += wait_ns;
+        if (wait_ns > stats->max_wait_ns) stats->max_wait_ns = wait_ns;
         mon_leave(&shm->reg_monitor);
         return -1;
     }
-    int can_register = 1;
+
+    int already_enrolled = 0;
+    int wait_c = -1;
     for (int i = 0; i < BUNDLE_SIZE; i++) {
+        int c = bundle[i];
+        if (shm->roster[c][sid]) {
+            already_enrolled = 1;
+            break;
+        }
+        if (wait_c == -1 &&
+            (shm->enrolled[c] >= shm->cap[c] || shm->wq_count[c] > 0)) {
+            wait_c = c;
+        }
+    }
+
+    /* FIFO waiting list on seat_free[wait_c]: wait in arrival order if full. */
+    if (!already_enrolled && wait_c != -1) {
+        int waiting = monitor_count_waiting(shm, cfg->courses);
+        int finished = monitor_count_finished(shm, cfg);
+        if (waiting + finished + 1 < cfg->students) {
+            struct timespec wq_start, wq_end;
+            stats_now(&wq_start);
+            wq_push(shm, wait_c, sid);
+            int relayed = 0;
+            while (!ipc_should_terminate() && !shm->stop_flag &&
+                   (monitor_count_waiting(shm, cfg->courses) +
+                    monitor_count_finished(shm, cfg) < cfg->students) &&
+                   (shm->enrolled[wait_c] >= shm->cap[wait_c] ||
+                    !wq_is_head(shm, wait_c, sid))) {
+                if (shm->enrolled[wait_c] < shm->cap[wait_c] &&
+                    !wq_is_head(shm, wait_c, sid) &&
+                    !relayed && shm->seat_free[wait_c].count > 0) {
+                    relayed = 1;
+                    cond_signal(&shm->reg_monitor, &shm->seat_free[wait_c]);
+                    continue;
+                }
+                cond_wait(&shm->reg_monitor, &shm->seat_free[wait_c]);
+                relayed = 0;
+            }
+            wq_remove(shm, wait_c, sid);
+            stats_now(&wq_end);
+            wait_ns += stats_elapsed_ns(&wq_start, &wq_end);
+        }
+    }
+
+    stats->total_wait_ns += wait_ns;
+    if (wait_ns > stats->max_wait_ns) stats->max_wait_ns = wait_ns;
+
+    if (ipc_should_terminate() || shm->stop_flag) {
+        if (wait_c != -1 && shm->wq_count[wait_c] > 0) {
+            cond_signal(&shm->reg_monitor, &shm->seat_free[wait_c]);
+        }
+        mon_leave(&shm->reg_monitor);
+        return -1;
+    }
+
+    int can_register = !already_enrolled;
+    for (int i = 0; i < BUNDLE_SIZE && can_register; i++) {
         int c = bundle[i];
         if (shm->enrolled[c] >= shm->cap[c] || shm->roster[c][sid]) {
             can_register = 0;
@@ -65,8 +183,16 @@ static int monitor_register(SharedData *shm, const Config *cfg, int sid,
             enrolled++;
         }
         stats->seats_taken += (long)enrolled;
+    } else {
+        stats->rejected_attempts++;
     }
-    if (!enrolled) stats->rejected_attempts++;
+
+    if (wait_c != -1 && shm->wq_count[wait_c] > 0 &&
+        (shm->enrolled[wait_c] < shm->cap[wait_c] ||
+         monitor_count_waiting(shm, cfg->courses) +
+         monitor_count_finished(shm, cfg) >= cfg->students)) {
+        cond_signal(&shm->reg_monitor, &shm->seat_free[wait_c]);
+    }
     mon_leave(&shm->reg_monitor);
     return enrolled;
 }
@@ -80,6 +206,9 @@ static int monitor_drop(SharedData *shm, int sid, int section,
         if (shm->enrolled[section] > 0) shm->enrolled[section]--;
         stats->seats_dropped++;
         dropped = 1;
+        if (shm->wq_count[section] > 0) {
+            cond_signal(&shm->reg_monitor, &shm->seat_free[section]);
+        }
     }
     mon_leave(&shm->reg_monitor);
     return dropped;
@@ -261,7 +390,9 @@ int student_run(SharedData *shm, const Config *cfg, int student_id) {
         int bundle[BUNDLE_SIZE];
         choose_bundle(cfg, bundle, &seed);
         if (cfg->mode == MODE_MONITOR) {
-            (void)monitor_register(shm, cfg, student_id, bundle, stats);
+            if (monitor_register(shm, cfg, student_id, bundle, stats) < 0) {
+                break;
+            }
             if ((double)rand_r(&seed) / (double)RAND_MAX < 0.05) {
                 int candidates[BUNDLE_SIZE], count = 0;
                 for (int i = 0; i < BUNDLE_SIZE; i++)
@@ -280,6 +411,9 @@ int student_run(SharedData *shm, const Config *cfg, int student_id) {
         if (cfg->items <= 0) stats_sleep_us(1000);
     }
 
+    if (cfg->mode == MODE_MONITOR) {
+        monitor_notify_exit(shm, cfg);
+    }
     stats->sem_ops = mon_get_sem_ops();
     return 0;
 }
