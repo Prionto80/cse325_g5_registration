@@ -20,7 +20,7 @@ typedef struct {
 
 /* Core monitor interface (Section 7) */
 void mon_init(monitor_t *m);
-void mon_enter(monitor_t *m);
+int mon_enter(monitor_t *m);
 void mon_leave(monitor_t *m);
 void cond_init(cond_t *c);
 void cond_wait(monitor_t *m, cond_t *c);

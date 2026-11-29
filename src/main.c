@@ -3,7 +3,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t alarm_fired = 0;
+
+static void handle_deadlock_alarm(int sig) {
+    (void)sig;
+    alarm_fired = 1;
+    ipc_set_terminate();
+}
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
@@ -124,23 +137,100 @@ int main(int argc, char **argv) {
     struct timespec t_start, t_end;
     stats_now(&t_start);
 
-    /*
-     * TODO(Teammate 2): Implement Registrar multi-process orchestration here:
-     *   1. Fork 1 auditor child -> call auditor_run(shm, &cfg) and _exit().
-     *   2. Fork cfg.students student children -> call student_run(shm, &cfg, s) and _exit().
-     *   3. Open AUDIT_FIFO_PATH for reading and copy auditor lines into AUDIT_LOG_PATH (audit.txt).
-     *   4. For MODE_ATOMIC_BAD, set alarm((unsigned)cfg.timeout_sec) to detect circular-wait
-     *      deadlock; if timeout fires, set shm->deadlock_detected = 1, terminate blocked children,
-     *      and break out cleanly without hanging.
-     *   5. Once students exit (or SIGINT/SIGALRM triggers), set shm->stop_flag = 1,
-     *      waitpid() for every child (zero zombies/orphans), and close audit.txt.
-     */
-    (void)student_run;
-    (void)auditor_run;
+    int fifo_fd = open(AUDIT_FIFO_PATH, O_RDONLY | O_NONBLOCK);
+    if (fifo_fd == -1) {
+        perror("open(audit fifo)");
+        ipc_destroy(shm, shm_fd, 1);
+        return 1;
+    }
+    FILE *audit_log = fopen(AUDIT_LOG_PATH, "w");
+    if (!audit_log) {
+        perror("fopen(audit log)");
+        close(fifo_fd);
+        ipc_destroy(shm, shm_fd, 1);
+        return 1;
+    }
 
-    /* Part 1 IPC + Monitor smoke check until Teammate 2 & 3 implement workers */
-    mon_enter(&shm->reg_monitor);
-    mon_leave(&shm->reg_monitor);
+    pid_t children[MAX_STUDENTS + 1];
+    int is_student[MAX_STUDENTS + 1];
+    int child_count = 0, student_count = 0;
+    pid_t auditor = fork();
+    if (auditor == 0) _exit(auditor_run(shm, &cfg) == 0 ? 0 : 1);
+    if (auditor > 0) {
+        children[child_count] = auditor;
+        is_student[child_count++] = 0;
+    } else {
+        perror("fork(auditor)");
+        shm->stop_flag = 1;
+    }
+
+    for (int sid = 0; sid < cfg.students && auditor > 0 &&
+         !ipc_should_terminate(); sid++) {
+        pid_t child = fork();
+        if (child == 0) _exit(student_run(shm, &cfg, sid) == 0 ? 0 : 1);
+        if (child < 0) {
+            perror("fork(student)");
+            shm->stop_flag = 1;
+            break;
+        }
+        children[child_count] = child;
+        is_student[child_count++] = 1;
+        student_count++;
+    }
+
+    if (cfg.mode == MODE_ATOMIC_BAD && student_count > 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = handle_deadlock_alarm;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGALRM, &sa, NULL);
+        alarm((unsigned)cfg.timeout_sec);
+    }
+
+    int alive = child_count;
+    char audit_buf[8192];
+    int termination_sent = 0;
+    while (alive > 0) {
+        if (ipc_should_terminate() && !termination_sent) {
+            if (alarm_fired && cfg.mode == MODE_ATOMIC_BAD) shm->deadlock_detected = 1;
+            shm->stop_flag = 1;
+            for (int i = 0; i < child_count; i++)
+                if (children[i] > 0) (void)kill(children[i], SIGTERM);
+            termination_sent = 1;
+        }
+
+        for (int i = 0; i < child_count; i++) {
+            if (children[i] <= 0) continue;
+            int status;
+            pid_t ended = waitpid(children[i], &status, WNOHANG);
+            if (ended == children[i] || (ended == -1 && errno == ECHILD)) {
+                if (is_student[i]) student_count--;
+                children[i] = -1;
+                alive--;
+            }
+        }
+        if (student_count == 0) shm->stop_flag = 1;
+
+        ssize_t bytes;
+        while ((bytes = read(fifo_fd, audit_buf, sizeof(audit_buf))) > 0)
+            (void)fwrite(audit_buf, 1, (size_t)bytes, audit_log);
+        if (alive > 0) {
+            struct pollfd pfd = { fifo_fd, POLLIN, 0 };
+            (void)poll(&pfd, 1, 20);
+        }
+    }
+    alarm(0);
+    shm->stop_flag = 1;
+    if (student_count > 0) {
+        for (int i = 0; i < child_count; i++)
+            if (children[i] > 0 && is_student[i]) (void)kill(children[i], SIGTERM);
+    }
+    /* Every spawned child has been reaped; drain any final auditor records. */
+    ssize_t bytes;
+    while ((bytes = read(fifo_fd, audit_buf, sizeof(audit_buf))) > 0)
+        (void)fwrite(audit_buf, 1, (size_t)bytes, audit_log);
+    fclose(audit_log);
+    close(fifo_fd);
 
     stats_now(&t_end);
     double elapsed_s = stats_elapsed_sec(&t_start, &t_end);

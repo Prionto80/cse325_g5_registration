@@ -1,4 +1,4 @@
-#include "monitor.h"
+#include "common.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -23,15 +23,17 @@ void mon_add_sem_ops(unsigned long long n) {
     g_sem_ops += n;
 }
 
-static void sem_wait_counted(sem_t *s) {
+static int sem_wait_counted(sem_t *s) {
     while (sem_wait(s) == -1) {
         if (errno == EINTR) {
+            if (ipc_should_terminate()) return -1;
             continue;
         }
         perror("monitor sem_wait");
-        return;
+        return -1;
     }
     g_sem_ops++;
+    return 0;
 }
 
 static void sem_post_counted(sem_t *s) {
@@ -63,8 +65,8 @@ void mon_destroy(monitor_t *m) {
     sem_destroy(&m->next);
 }
 
-void mon_enter(monitor_t *m) {
-    sem_wait_counted(&m->mutex);
+int mon_enter(monitor_t *m) {
+    return sem_wait_counted(&m->mutex);
 }
 
 void mon_leave(monitor_t *m) {
